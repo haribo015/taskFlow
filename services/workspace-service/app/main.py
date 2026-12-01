@@ -8,12 +8,12 @@ from tortoise.contrib.fastapi import RegisterTortoise
 
 from app.clients import UserDirectory
 from app.config import Settings, get_settings
-from app.messaging import make_publisher
+from app.outbox import OutboxRelay
 from app.routers import router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-MODELS = {"models": ["app.models"]}
+MODELS = {"models": ["app.models", "app.outbox"]}
 
 
 def create_app(settings: Settings | None = None, *, init_resources: bool = True) -> FastAPI:
@@ -30,14 +30,14 @@ def create_app(settings: Settings | None = None, *, init_resources: bool = True)
             ),
             httpx.AsyncClient(base_url=settings.user_service_url, timeout=5.0) as http,
         ):
-            publisher = make_publisher(settings.rabbitmq_url)
-            await publisher.start()
-            app.state.publisher = publisher
+            relay = OutboxRelay(settings.rabbitmq_url)
+            await relay.start()
+            app.state.outbox_relay = relay
             app.state.user_directory = UserDirectory(http)
             try:
                 yield
             finally:
-                await publisher.close()
+                await relay.close()
 
     app = FastAPI(
         title="TaskFlow - WorkspaceService",

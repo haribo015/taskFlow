@@ -2,7 +2,7 @@ from httpx import AsyncClient
 
 from app.events import handle_event
 from app.models import Task
-from tests.conftest import FakePublisher, auth
+from tests.conftest import auth, recorded_events
 
 
 async def create_task(client: AsyncClient, user: int = 1, **overrides) -> dict:
@@ -16,15 +16,13 @@ async def test_health(client: AsyncClient) -> None:
     assert (await client.get("/health")).json()["service"] == "task-service"
 
 
-async def test_create_task_defaults_and_event(
-    client: AsyncClient, publisher: FakePublisher
-) -> None:
+async def test_create_task_defaults_and_event(client: AsyncClient) -> None:
     task = await create_task(client, assignee_id=2, due_date="2030-01-31", priority="high")
     assert task["status"] == "todo"
     assert task["priority"] == "high"
     assert task["created_by"] == 1
     assert task["completed_at"] is None
-    routing_key, data = publisher.events[0]
+    routing_key, data = (await recorded_events())[0]
     assert routing_key == "task.created"
     assert data["id"] == task["id"] and data["assignee_id"] == 2
 
@@ -63,16 +61,14 @@ async def test_list_with_filters(client: AsyncClient) -> None:
     assert {t["title"] for t in mine.json()} == {"b", "c"}
 
 
-async def test_status_transitions_track_completion(
-    client: AsyncClient, publisher: FakePublisher
-) -> None:
+async def test_status_transitions_track_completion(client: AsyncClient) -> None:
     task = await create_task(client)
     url = f"/api/tasks/{task['id']}"
 
     done = await client.patch(url, json={"status": "done"}, headers=auth(2))
     assert done.status_code == 200
     assert done.json()["completed_at"] is not None
-    assert publisher.events[-1][0] == "task.updated"
+    assert (await recorded_events())[-1][0] == "task.updated"
 
     reopened = await client.patch(url, json={"status": "in_progress"}, headers=auth(1))
     assert reopened.json()["completed_at"] is None
@@ -90,11 +86,11 @@ async def test_partial_update_can_clear_fields(client: AsyncClient) -> None:
     assert cleared.json()["due_date"] is None
 
 
-async def test_delete_task(client: AsyncClient, publisher: FakePublisher) -> None:
+async def test_delete_task(client: AsyncClient) -> None:
     task = await create_task(client)
     url = f"/api/tasks/{task['id']}"
     assert (await client.delete(url, headers=auth(1))).status_code == 204
-    assert publisher.events[-1][0] == "task.deleted"
+    assert (await recorded_events())[-1][0] == "task.deleted"
     assert (await client.get(url, headers=auth(1))).status_code == 404
 
 

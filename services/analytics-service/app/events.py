@@ -1,10 +1,17 @@
-"""Consumes task.* and workspace.* events to maintain the analytics projection."""
+"""Consumes task.* and workspace.* events to maintain the analytics projection.
+
+Delivery is at least once (outbox relay, consumer retries): an event is applied in one
+transaction together with its ``event_id`` in ``processed_events``, so a duplicate is
+skipped, and a failure leaves nothing behind for the retry.
+"""
 
 import logging
 from datetime import UTC, date, datetime
 from typing import Any
 
-from app.models import ActivityEvent, TaskSnapshot
+from tortoise.transactions import in_transaction
+
+from app.models import ActivityEvent, ProcessedEvent, TaskSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +41,17 @@ def describe(routing_key: str, data: dict[str, Any]) -> str:
 
 
 async def handle_event(routing_key: str, event: dict[str, Any]) -> None:
+    event_id = event.get("event_id")
+    async with in_transaction():
+        if event_id is not None:
+            if await ProcessedEvent.exists(event_id=event_id):
+                logger.info("Duplicate event %s (%s) skipped", event_id, routing_key)
+                return
+            await ProcessedEvent.create(event_id=event_id)
+        await apply_event(routing_key, event)
+
+
+async def apply_event(routing_key: str, event: dict[str, Any]) -> None:
     data: dict[str, Any] = event.get("data", {})
 
     if routing_key in ("task.created", "task.updated"):

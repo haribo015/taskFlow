@@ -2,16 +2,17 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from tortoise.transactions import in_transaction
 
 from app.clients import WorkspaceDirectory, get_workspace_directory
-from app.messaging import EventPublisher, get_publisher
 from app.models import Task, TaskPriority, TaskStatus
+from app.outbox import OutboxRelay, get_outbox_relay, record_event
 from app.schemas import TaskCreate, TaskRead, TaskUpdate, task_event_data
 from app.security import AuthenticatedUser, CurrentUser
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
-Publisher = Annotated[EventPublisher, Depends(get_publisher)]
+Relay = Annotated[OutboxRelay, Depends(get_outbox_relay)]
 Directory = Annotated[WorkspaceDirectory, Depends(get_workspace_directory)]
 
 
@@ -53,7 +54,7 @@ def apply_status(task: Task, new_status: TaskStatus) -> None:
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED)
 async def create_task(
-    payload: TaskCreate, current: AuthenticatedUser, directory: Directory, publisher: Publisher
+    payload: TaskCreate, current: AuthenticatedUser, directory: Directory, relay: Relay
 ) -> Task:
     await ensure_member(directory, payload.workspace_id, current)
     await ensure_assignable(directory, payload.workspace_id, payload.assignee_id, current)
@@ -67,8 +68,10 @@ async def create_task(
         created_by=current.id,
     )
     apply_status(task, payload.status)
-    await task.save()
-    await publisher.publish("task.created", task_event_data(task), actor_id=current.id)
+    async with in_transaction():
+        await task.save()
+        await record_event("task.created", task_event_data(task), actor_id=current.id)
+    relay.notify()
     return task
 
 
@@ -114,7 +117,7 @@ async def update_task(
     payload: TaskUpdate,
     current: AuthenticatedUser,
     directory: Directory,
-    publisher: Publisher,
+    relay: Relay,
 ) -> Task:
     task = await get_task_for_member(task_id, directory, current)
     changes = payload.model_dump(exclude_unset=True)
@@ -130,17 +133,21 @@ async def update_task(
     if changes.get("status") is not None:
         apply_status(task, changes["status"])
 
-    await task.save()
-    await publisher.publish("task.updated", task_event_data(task), actor_id=current.id)
+    async with in_transaction():
+        await task.save()
+        await record_event("task.updated", task_event_data(task), actor_id=current.id)
+    relay.notify()
     return task
 
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_task(
-    task_id: int, current: AuthenticatedUser, directory: Directory, publisher: Publisher
+    task_id: int, current: AuthenticatedUser, directory: Directory, relay: Relay
 ) -> Response:
     task = await get_task_for_member(task_id, directory, current)
     data = task_event_data(task)
-    await task.delete()
-    await publisher.publish("task.deleted", data, actor_id=current.id)
+    async with in_transaction():
+        await task.delete()
+        await record_event("task.deleted", data, actor_id=current.id)
+    relay.notify()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

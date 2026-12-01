@@ -32,3 +32,13 @@ class ActivityEvent(Model):
     class Meta:
         table = "activity_events"
         ordering = ["-occurred_at", "-id"]
+
+
+class ProcessedEvent(Model):
+    """Events already applied: delivery is at least once, so duplicates are skipped."""
+
+    event_id = fields.UUIDField(primary_key=True)
+    processed_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "processed_events"

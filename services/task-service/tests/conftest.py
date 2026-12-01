@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10,7 +11,7 @@ from tortoise.contrib.fastapi import RegisterTortoise
 from app.clients import MemberInfo, get_workspace_directory
 from app.config import Settings, get_settings
 from app.main import MODELS, create_app
-from app.messaging import get_publisher
+from app.outbox import OutboxEvent, OutboxRelay, get_outbox_relay
 
 TEST_SETTINGS = Settings(
     database_url="sqlite://:memory:", jwt_secret="test-secret-with-at-least-32-bytes!!"
@@ -37,14 +38,12 @@ def auth(user_id: int) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-class FakePublisher:
-    def __init__(self) -> None:
-        self.events: list[tuple[str, dict[str, Any]]] = []
-
-    async def publish(
-        self, routing_key: str, data: dict[str, Any], *, actor_id: int | None = None
-    ) -> None:
-        self.events.append((routing_key, data))
+async def recorded_events() -> list[tuple[str, dict[str, Any]]]:
+    """Events written to the outbox, oldest first, as (routing key, data)."""
+    return [
+        (event.routing_key, json.loads(event.body)["data"])
+        for event in await OutboxEvent.all().order_by("id")
+    ]
 
 
 class FakeWorkspaceDirectory:
@@ -57,15 +56,15 @@ class FakeWorkspaceDirectory:
 
 
 @pytest.fixture
-def publisher() -> FakePublisher:
-    return FakePublisher()
+def relay() -> OutboxRelay:
+    return OutboxRelay(None)  # no broker: events stay in the outbox for the tests to read
 
 
 @pytest.fixture
-async def client(publisher: FakePublisher) -> AsyncIterator[AsyncClient]:
+async def client(relay: OutboxRelay) -> AsyncIterator[AsyncClient]:
     app = create_app(TEST_SETTINGS, init_resources=False)
     app.dependency_overrides[get_settings] = lambda: TEST_SETTINGS
-    app.dependency_overrides[get_publisher] = lambda: publisher
+    app.dependency_overrides[get_outbox_relay] = lambda: relay
     app.dependency_overrides[get_workspace_directory] = FakeWorkspaceDirectory
     async with RegisterTortoise(
         db_url=TEST_SETTINGS.database_url, modules=MODELS, generate_schemas=True

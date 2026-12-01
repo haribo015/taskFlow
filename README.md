@@ -80,7 +80,7 @@ flowchart LR
 | **Authentification** | UserService émet un **JWT** (HS256) contenant `sub`, `email` et `name`. Chaque service vérifie la signature avec un **secret partagé**, sans appeler UserService. |
 | **Données** | Une instance PostgreSQL, **une base par service** (*database per service*). Aucune clé étrangère entre services : on ne stocke que des identifiants. Les schémas sont créés au démarrage par Tortoise (`generate_schemas`). |
 | **Communication synchrone** | REST avec `httpx`. Le JWT de l'utilisateur est **transmis** à l'appel, et le service appelé applique ses propres règles d'accès. |
-| **Communication asynchrone** | RabbitMQ, exchange `topic` durable `taskflow.events`, messages persistants. Une panne du broker ne fait pas échouer la requête HTTP : l'erreur est journalisée. |
+| **Communication asynchrone** | RabbitMQ, exchange `topic` durable `taskflow.events`, messages persistants. Livraison **au moins une fois** : *transactional outbox* côté émetteur, retries puis *dead-letter queue* côté consommateur, déduplication par `event_id` (voir [Fiabilité des événements](#fiabilité-des-événements)). |
 | **Lecture analytique** | AnalyticsService construit sa propre **projection**, dans un style CQRS, à partir des événements. Il ne lit jamais la base de TaskService. |
 
 ### Flux d'événements
@@ -99,11 +99,11 @@ sequenceDiagram
     GW->>TS: proxy
     TS->>WS: GET /api/workspaces/7/members/{userId} (JWT transmis)
     WS-->>TS: 200 membre
-    TS->>TS: met à jour la tâche (completed_at)
-    TS-)MQ: publish task.updated
+    TS->>TS: une transaction : tâche (completed_at) + task.updated dans l'outbox
     TS-->>U: 200 tâche
+    TS-)MQ: le relais publie task.updated (confirmé par le broker)
     MQ-)AS: task.updated
-    AS->>AS: met à jour TaskSnapshot et ActivityEvent
+    AS->>AS: une transaction : event_id déjà vu ? sinon TaskSnapshot et ActivityEvent
     U->>GW: GET /api/analytics/workspaces/7
     GW->>AS: proxy
     AS-->>U: statistiques à jour
@@ -116,13 +116,50 @@ sequenceDiagram
 | `task.created` / `task.updated` | TaskService | AnalyticsService | Mise à jour de la projection |
 | `task.deleted` | TaskService | AnalyticsService | Retrait de la projection |
 
+### Fiabilité des événements
+
+Chaque message porte une enveloppe JSON :
+`{"event_id": "<uuid>", "event": "task.updated", "occurred_at": "…", "actor_id": 1, "data": {…}}`.
+
+```mermaid
+flowchart LR
+    subgraph emitter[TaskService / WorkspaceService]
+        route[Route HTTP] -->|même transaction| db[(données +<br/>outbox_events)]
+        db --> relay[Relais outbox<br/>tâche de fond]
+    end
+    relay -->|publish confirmé| ex{{taskflow.events}}
+    ex --> q[queue du consommateur]
+    q --> h[handler]
+    h -->|succès| ack([ack])
+    h -->|échec n < 4| rq[queue .retry<br/>TTL 5 s] -->|expiration| q
+    h -->|échec n = 4 ou message invalide| dlq[queue .dlq]
+```
+
+| Panne | Comportement |
+|---|---|
+| **Broker injoignable à l'émission** | La route écrit l'événement dans la table `outbox_events` **dans la même transaction** que la donnée ([`app/outbox.py`](services/task-service/app/outbox.py)) : la requête réussit, et un événement n'existe que si la modification est validée. Un relais en tâche de fond publie les événements en attente dans l'ordre, avec *publisher confirms*, et ne les marque publiés qu'après l'accord du broker. Si RabbitMQ est absent, il réessaie avec un backoff exponentiel (1 s à 30 s). Les événements publiés sont purgés après 24 h. |
+| **Handler en échec** | Le message est recopié dans `<queue>.retry` (TTL 5 s), puis RabbitMQ le renvoie dans `<queue>` en passant par l'exchange par défaut : seul le consommateur en échec le revoit. Les en-têtes `x-failed-attempts`, `x-original-routing-key` et `x-last-error` suivent le message ([`app/messaging.py`](services/task-service/app/messaging.py)). |
+| **Échecs répétés ou message invalide** | Après 4 tentatives, ou tout de suite pour un corps qui n'est pas un objet JSON ou une `ValueError`, le message est parqué dans `<queue>.dlq`. On l'inspecte depuis la console RabbitMQ (*Queues > … .dlq > Get messages*), et on peut le rejouer avec un *shovel* vers la queue principale une fois le problème corrigé. |
+| **Broker injoignable pendant la redirection** | Le message n'est pas acquitté : RabbitMQ le redélivre au retour du canal. |
+| **Doublons** | Ils sont possibles : relais interrompu entre publication et marquage, redélivrance. AnalyticsService enregistre chaque `event_id` traité dans `processed_events`, dans la même transaction que la projection : un doublon est ignoré, et un échec ne laisse aucune trace qui bloquerait la tentative suivante. La purge des tâches par TaskService est idempotente par nature. |
+
+Démonstration avec Docker Compose :
+
+```bash
+docker compose stop rabbitmq      # créer ou modifier des tâches : les requêtes répondent 201
+docker compose exec postgres psql -U taskflow -d tasks_db   -c "select routing_key, attempts, last_error from outbox_events where published_at is null"
+docker compose start rabbitmq     # les événements partent, les statistiques se mettent à jour
+docker compose logs -f analytics-service   # retries et passages en DLQ
+```
+
 ---
 
 ## Microservices
 
 Chaque service suit la même organisation : `app/main.py`, `config.py`, `models.py`
-(Tortoise), `schemas.py` (Pydantic), `routers.py` et `security.py` (JWT). La
-documentation OpenAPI est disponible via le gateway, à l'adresse `/api/<domaine>/docs`.
+(Tortoise), `schemas.py` (Pydantic), `routers.py` et `security.py` (JWT). Les services
+qui échangent des événements ajoutent `messaging.py` (RabbitMQ) et, pour les émetteurs,
+`outbox.py`. La documentation OpenAPI est disponible via le gateway, à l'adresse `/api/<domaine>/docs`.
 
 ### UserService · [`services/user-service`](services/user-service)
 
@@ -511,7 +548,14 @@ entre services, et le mTLS s'applique aussi à ces appels.
   policy-controller ou Kyverno).
 - **Verrouillage par hash** des dépendances Python (`pip install --require-hashes`).
 - **Migrations** : remplacer `generate_schemas` par Aerich.
-- **Bibliothèque partagée** : `security.py` et `messaging.py` sont copiés à l'identique
-  dans chaque service pour garder les images indépendantes. On pourrait en faire un
+- **Bibliothèque partagée** : `security.py`, `messaging.py` et `outbox.py` sont copiés à l'identique
+  dans les services qui les utilisent, pour garder les images indépendantes. On pourrait en faire un
   paquet interne.
-- **Fiabilité** : un *outbox pattern* garantirait la publication des événements.
+- **Ordre des événements** : un message réessayé repasse derrière les suivants. Un
+  `task.updated` ancien pourrait alors écraser un état plus récent dans la projection.
+  Comparer un numéro de version de la tâche éviterait ce cas.
+- **Relais outbox à plusieurs réplicas** : chaque réplica publierait les mêmes lignes
+  (doublons absorbés par la déduplication). `SELECT … FOR UPDATE SKIP LOCKED` les
+  répartirait entre réplicas.
+- **Purge de `processed_events`** : la table de déduplication d'AnalyticsService grossit
+  sans limite ; une purge au-delà de la durée maximale de redélivrance suffirait.

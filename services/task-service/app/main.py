@@ -9,12 +9,13 @@ from tortoise.contrib.fastapi import RegisterTortoise
 from app.clients import WorkspaceDirectory
 from app.config import Settings, get_settings
 from app.events import QUEUE_NAME, ROUTING_KEYS, handle_event
-from app.messaging import make_publisher, start_consumer
+from app.messaging import start_consumer
+from app.outbox import OutboxRelay
 from app.routers import router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-MODELS = {"models": ["app.models"]}
+MODELS = {"models": ["app.models", "app.outbox"]}
 
 
 def create_app(settings: Settings | None = None, *, init_resources: bool = True) -> FastAPI:
@@ -31,21 +32,21 @@ def create_app(settings: Settings | None = None, *, init_resources: bool = True)
             ),
             httpx.AsyncClient(base_url=settings.workspace_service_url, timeout=5.0) as http,
         ):
-            publisher = make_publisher(settings.rabbitmq_url)
-            await publisher.start()
+            relay = OutboxRelay(settings.rabbitmq_url)
+            await relay.start()
             consumer = None
             if settings.rabbitmq_url:
                 consumer = await start_consumer(
                     settings.rabbitmq_url, QUEUE_NAME, ROUTING_KEYS, handle_event
                 )
-            app.state.publisher = publisher
+            app.state.outbox_relay = relay
             app.state.workspace_directory = WorkspaceDirectory(http)
             try:
                 yield
             finally:
                 if consumer is not None:
                     await consumer.close()
-                await publisher.close()
+                await relay.close()
 
     app = FastAPI(
         title="TaskFlow - TaskService",

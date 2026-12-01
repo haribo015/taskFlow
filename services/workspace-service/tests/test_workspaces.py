@@ -1,6 +1,6 @@
 from httpx import AsyncClient
 
-from tests.conftest import FakePublisher, auth
+from tests.conftest import auth, recorded_events
 
 
 async def create_workspace(client: AsyncClient, owner: int = 1, name: str = "Projet") -> dict:
@@ -19,13 +19,11 @@ async def test_requires_authentication(client: AsyncClient) -> None:
     assert (await client.get("/api/workspaces")).status_code == 401
 
 
-async def test_create_workspace_makes_creator_owner(
-    client: AsyncClient, publisher: FakePublisher
-) -> None:
+async def test_create_workspace_makes_creator_owner(client: AsyncClient) -> None:
     workspace = await create_workspace(client)
     assert workspace["my_role"] == "owner"
     assert workspace["member_count"] == 1
-    assert publisher.events[0][0] == "workspace.created"
+    assert (await recorded_events())[0][0] == "workspace.created"
 
     listing = await client.get("/api/workspaces", headers=auth(1))
     assert [w["id"] for w in listing.json()] == [workspace["id"]]
@@ -38,9 +36,7 @@ async def test_non_member_cannot_see_workspace(client: AsyncClient) -> None:
     assert (await client.get("/api/workspaces", headers=auth(2))).json() == []
 
 
-async def test_add_member_resolves_user_through_user_service(
-    client: AsyncClient, publisher: FakePublisher
-) -> None:
+async def test_add_member_resolves_user_through_user_service(client: AsyncClient) -> None:
     wid = (await create_workspace(client))["id"]
     response = await client.post(
         f"/api/workspaces/{wid}/members", json={"email": "BOB@example.com"}, headers=auth(1)
@@ -52,7 +48,7 @@ async def test_add_member_resolves_user_through_user_service(
         "full_name": "Bob",
         "role": "member",
     }
-    assert publisher.events[-1][0] == "workspace.member_added"
+    assert (await recorded_events())[-1][0] == "workspace.member_added"
 
     members = await client.get(f"/api/workspaces/{wid}/members", headers=auth(2))
     assert {m["user_id"] for m in members.json()} == {1, 2}
@@ -97,7 +93,7 @@ async def test_membership_check_endpoint(client: AsyncClient) -> None:
     assert outsider.status_code == 404
 
 
-async def test_update_and_delete_permissions(client: AsyncClient, publisher: FakePublisher) -> None:
+async def test_update_and_delete_permissions(client: AsyncClient) -> None:
     wid = (await create_workspace(client))["id"]
     await client.post(
         f"/api/workspaces/{wid}/members",
@@ -112,7 +108,7 @@ async def test_update_and_delete_permissions(client: AsyncClient, publisher: Fak
 
     assert (await client.delete(f"/api/workspaces/{wid}", headers=auth(2))).status_code == 403
     assert (await client.delete(f"/api/workspaces/{wid}", headers=auth(1))).status_code == 204
-    assert publisher.events[-1] == ("workspace.deleted", {"workspace_id": wid})
+    assert (await recorded_events())[-1] == ("workspace.deleted", {"workspace_id": wid})
     assert (await client.get(f"/api/workspaces/{wid}", headers=auth(1))).status_code == 404
 
 

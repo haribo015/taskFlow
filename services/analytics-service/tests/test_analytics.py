@@ -1,9 +1,11 @@
 from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
 
+import pytest
 from httpx import AsyncClient
 
 from app.events import handle_event
-from app.models import ActivityEvent, TaskSnapshot
+from app.models import ActivityEvent, ProcessedEvent, TaskSnapshot
 from tests.conftest import auth
 
 NOW = datetime.now(UTC)
@@ -89,3 +91,24 @@ async def test_workspace_deleted_purges_projection() -> None:
     assert await TaskSnapshot.filter(workspace_id=10).count() == 0
     assert await ActivityEvent.filter(workspace_id=10).count() == 0
     assert await TaskSnapshot.filter(workspace_id=20).count() == 1
+
+
+async def test_duplicate_event_is_applied_once() -> None:
+    event = {**task_event(1), "event_id": str(uuid4())}
+    await handle_event("task.created", event)
+    await handle_event("task.created", event)  # redelivered
+    assert await ActivityEvent.filter(event="task.created").count() == 1
+    assert await ProcessedEvent.filter(event_id=event["event_id"]).exists()
+
+
+async def test_failed_event_leaves_nothing_behind_for_the_retry() -> None:
+    event = {**task_event(1), "event_id": str(uuid4())}
+    del event["data"]["title"]
+    with pytest.raises(KeyError):
+        await handle_event("task.created", event)
+    assert not await ProcessedEvent.exists()
+    assert not await TaskSnapshot.exists()
+
+    event["data"]["title"] = "Tâche 1"
+    await handle_event("task.created", event)  # the retry succeeds
+    assert await TaskSnapshot.filter(task_id=1).exists()

@@ -4,14 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from tortoise.transactions import in_transaction
 
 from app.clients import UserDirectory, get_user_directory
-from app.messaging import EventPublisher, get_publisher
 from app.models import Membership, Role, Workspace
+from app.outbox import OutboxRelay, get_outbox_relay, record_event
 from app.schemas import MemberAdd, MemberRead, WorkspaceCreate, WorkspaceRead, WorkspaceUpdate
 from app.security import AuthenticatedUser
 
 router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
-Publisher = Annotated[EventPublisher, Depends(get_publisher)]
+Relay = Annotated[OutboxRelay, Depends(get_outbox_relay)]
 Directory = Annotated[UserDirectory, Depends(get_user_directory)]
 
 MANAGERS = (Role.OWNER, Role.ADMIN)
@@ -56,7 +56,7 @@ def to_member_read(membership: Membership) -> MemberRead:
 
 @router.post("", response_model=WorkspaceRead, status_code=status.HTTP_201_CREATED)
 async def create_workspace(
-    payload: WorkspaceCreate, current: AuthenticatedUser, publisher: Publisher
+    payload: WorkspaceCreate, current: AuthenticatedUser, relay: Relay
 ) -> WorkspaceRead:
     async with in_transaction():
         workspace = await Workspace.create(
@@ -69,11 +69,12 @@ async def create_workspace(
             user_full_name=current.full_name,
             role=Role.OWNER,
         )
-    await publisher.publish(
-        "workspace.created",
-        {"workspace_id": workspace.id, "name": workspace.name, "owner_id": current.id},
-        actor_id=current.id,
-    )
+        await record_event(
+            "workspace.created",
+            {"workspace_id": workspace.id, "name": workspace.name, "owner_id": current.id},
+            actor_id=current.id,
+        )
+    relay.notify()
     return await to_workspace_read(workspace, Role.OWNER)
 
 
@@ -95,7 +96,7 @@ async def read_workspace(workspace_id: int, current: AuthenticatedUser) -> Works
 
 @router.patch("/{workspace_id}", response_model=WorkspaceRead)
 async def update_workspace(
-    workspace_id: int, payload: WorkspaceUpdate, current: AuthenticatedUser, publisher: Publisher
+    workspace_id: int, payload: WorkspaceUpdate, current: AuthenticatedUser, relay: Relay
 ) -> WorkspaceRead:
     membership = await get_membership(workspace_id, current.id)
     require_role(membership, *MANAGERS)
@@ -104,26 +105,30 @@ async def update_workspace(
         workspace.name = payload.name.strip()
     if payload.description is not None:
         workspace.description = payload.description
-    await workspace.save()
-    await publisher.publish(
-        "workspace.updated",
-        {"workspace_id": workspace.id, "name": workspace.name},
-        actor_id=current.id,
-    )
+    async with in_transaction():
+        await workspace.save()
+        await record_event(
+            "workspace.updated",
+            {"workspace_id": workspace.id, "name": workspace.name},
+            actor_id=current.id,
+        )
+    relay.notify()
     return await to_workspace_read(workspace, membership.role)
 
 
 @router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workspace(
-    workspace_id: int, current: AuthenticatedUser, publisher: Publisher
+    workspace_id: int, current: AuthenticatedUser, relay: Relay
 ) -> Response:
     membership = await get_membership(workspace_id, current.id)
     require_role(membership, Role.OWNER)
-    await membership.workspace.delete()
-    # TaskService and AnalyticsService react to this event to clean up their own data
-    await publisher.publish(
-        "workspace.deleted", {"workspace_id": workspace_id}, actor_id=current.id
-    )
+    async with in_transaction():
+        await membership.workspace.delete()
+        # TaskService and AnalyticsService react to this event to clean up their own data
+        await record_event(
+            "workspace.deleted", {"workspace_id": workspace_id}, actor_id=current.id
+        )
+    relay.notify()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -142,7 +147,7 @@ async def add_member(
     payload: MemberAdd,
     current: AuthenticatedUser,
     directory: Directory,
-    publisher: Publisher,
+    relay: Relay,
 ) -> MemberRead:
     membership = await get_membership(workspace_id, current.id)
     require_role(membership, *MANAGERS)
@@ -153,18 +158,20 @@ async def add_member(
     if await Membership.exists(workspace_id=workspace_id, user_id=user.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "User is already a member")
 
-    new_member = await Membership.create(
-        workspace_id=workspace_id,
-        user_id=user.id,
-        user_email=user.email,
-        user_full_name=user.full_name,
-        role=payload.role,
-    )
-    await publisher.publish(
-        "workspace.member_added",
-        {"workspace_id": workspace_id, "user_id": user.id, "role": payload.role.value},
-        actor_id=current.id,
-    )
+    async with in_transaction():
+        new_member = await Membership.create(
+            workspace_id=workspace_id,
+            user_id=user.id,
+            user_email=user.email,
+            user_full_name=user.full_name,
+            role=payload.role,
+        )
+        await record_event(
+            "workspace.member_added",
+            {"workspace_id": workspace_id, "user_id": user.id, "role": payload.role.value},
+            actor_id=current.id,
+        )
+    relay.notify()
     return to_member_read(new_member)
 
 
@@ -180,7 +187,7 @@ async def read_member(workspace_id: int, user_id: int, current: AuthenticatedUse
 
 @router.delete("/{workspace_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def remove_member(
-    workspace_id: int, user_id: int, current: AuthenticatedUser, publisher: Publisher
+    workspace_id: int, user_id: int, current: AuthenticatedUser, relay: Relay
 ) -> Response:
     membership = await get_membership(workspace_id, current.id)
     if user_id != current.id:  # anyone may leave, only managers may remove others
@@ -190,10 +197,12 @@ async def remove_member(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Member not found")
     if target.role == Role.OWNER:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "The owner cannot be removed")
-    await target.delete()
-    await publisher.publish(
-        "workspace.member_removed",
-        {"workspace_id": workspace_id, "user_id": user_id},
-        actor_id=current.id,
-    )
+    async with in_transaction():
+        await target.delete()
+        await record_event(
+            "workspace.member_removed",
+            {"workspace_id": workspace_id, "user_id": user_id},
+            actor_id=current.id,
+        )
+    relay.notify()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
