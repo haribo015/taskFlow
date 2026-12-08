@@ -24,6 +24,8 @@ spec:
       labels:
         app: user-service
     spec:
+      serviceAccountName: user-service
+      automountServiceAccountToken: false
       containers:
         - name: user-service
           image: taskflow/user-service:latest
@@ -91,6 +93,8 @@ spec:
       labels:
         app: workspace-service
     spec:
+      serviceAccountName: workspace-service
+      automountServiceAccountToken: false
       containers:
         - name: workspace-service
           image: taskflow/workspace-service:latest
@@ -166,6 +170,8 @@ spec:
       labels:
         app: task-service
     spec:
+      serviceAccountName: task-service
+      automountServiceAccountToken: false
       containers:
         - name: task-service
           image: taskflow/task-service:latest
@@ -241,6 +247,8 @@ spec:
       labels:
         app: analytics-service
     spec:
+      serviceAccountName: analytics-service
+      automountServiceAccountToken: false
       containers:
         - name: analytics-service
           image: taskflow/analytics-service:latest

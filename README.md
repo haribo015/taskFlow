@@ -527,6 +527,7 @@ flowchart LR
 | `Namespace` avec `istio-injection: enabled` | Un proxy Envoy est injecté dans chaque pod applicatif |
 | `Deployment`, `Service`, sondes `startup`/`readiness`/`liveness` | Six applications, images chargées dans Minikube (`imagePullPolicy: Never`) |
 | `StatefulSet` et volumes persistants | PostgreSQL et RabbitMQ, sans sidecar |
+| `ServiceAccount`, `Role`, `RoleBinding` ([`rbac.yaml`](k8s/base/rbac.yaml)) | Une identité par pod, sans jeton d'API monté ; rôles `taskflow-viewer` (lecture seule) et `taskflow-operator` (déploiement, mise à l'échelle), sans accès aux `Secret` |
 | `ConfigMap`, `Secret` | Configuration, et identifiants générés par `scripts/k8s_secrets.py` (jamais commités) |
 | `Gateway`, `VirtualService` | Entrée Istio vers le gateway Nginx |
 | [`resilience.yaml`](k8s/istio/resilience.yaml) | Timeout et retries vers WorkspaceService |

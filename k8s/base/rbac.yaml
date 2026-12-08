@@ -1,0 +1,158 @@
+# RBAC for the taskflow namespace.
+#
+# 1. Workload identities: one ServiceAccount per workload. None of the
+#    applications calls the Kubernetes API, so no Role is bound to them and their
+#    API token is not mounted. These accounts also give each pod its own mTLS
+#    identity in Istio: spiffe://cluster.local/ns/taskflow/sa/<name>.
+# 2. Human / CI identities: a read-only "viewer" and an "operator" that can roll
+#    out and scale the applications. Neither can read Secrets, exec into pods or
+#    change RBAC. They are ServiceAccounts so that the rules can be checked on
+#    Minikube with `kubectl auth can-i --as=system:serviceaccount:taskflow:<name>`.
+---
+# The default account is used by any pod that names no account: no token either.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: user-service
+  labels:
+    app: user-service
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workspace-service
+  labels:
+    app: workspace-service
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: task-service
+  labels:
+    app: task-service
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: analytics-service
+  labels:
+    app: analytics-service
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  labels:
+    app: gateway
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+automountServiceAccountToken: false
+---
+# Read-only access to the namespace, Secrets excluded.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskflow-viewer
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, persistentvolumeclaims, events, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.istio.io, security.istio.io, telemetry.istio.io]
+    resources: ["*"]
+    verbs: [get, list, watch]
+---
+# Day-to-day operations: roll out a new image, scale, restart a pod.
+# No access to Secrets, pods/exec, RBAC objects or Istio security policies.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskflow-operator
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, persistentvolumeclaims, events, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, deployments/scale]
+    verbs: [patch, update]
+  - apiGroups: [networking.istio.io]
+    resources: [virtualservices, destinationrules]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskflow-viewer
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskflow-operator
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskflow-viewer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: taskflow-viewer
+subjects:
+  - kind: ServiceAccount
+    name: taskflow-viewer
+    namespace: taskflow
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskflow-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: taskflow-operator
+subjects:
+  - kind: ServiceAccount
+    name: taskflow-operator
+    namespace: taskflow

@@ -151,7 +151,7 @@ minikube image ls | grep taskflow
 ```bash
 kubectl apply -f k8s/namespace.yaml
 python scripts/k8s_secrets.py          # Secret Kubernetes, identifiants dans .k8s.env
-kubectl apply -k k8s/base              # ConfigMap, PostgreSQL, RabbitMQ, services, front, gateway
+kubectl apply -k k8s/base              # RBAC, ConfigMap, PostgreSQL, RabbitMQ, services, front, gateway
 kubectl apply -f k8s/istio/gateway.yaml      # entrée Istio -> gateway Nginx
 kubectl apply -f k8s/istio/resilience.yaml   # timeout et retries vers WorkspaceService
 
@@ -341,6 +341,36 @@ Résultat observé, par exemple :
 Le graphe Kiali montre ces erreurs. Une icône d'éclair signale le circuit breaker sur
 `workspace-service`. Relancer `load` après le `delete` : toutes les réponses
 redeviennent `200`.
+
+### 6.6 RBAC
+
+[k8s/base/rbac.yaml](k8s/base/rbac.yaml) est appliqué avec le reste de `k8s/base` :
+
+| Identité | Droits |
+|---|---|
+| Un `ServiceAccount` par pod (`user-service`, `task-service`, `postgres`…) | Aucun : les applications n'appellent pas l'API Kubernetes, et leur jeton n'est pas monté (`automountServiceAccountToken: false`). Le compte `default` est verrouillé de la même façon. |
+| `taskflow-viewer` | Lecture des pods, de leurs logs, des services, déploiements, ConfigMaps et objets Istio. **Pas** des `Secret`. |
+| `taskflow-operator` | Lecture, plus mise à jour et mise à l'échelle des déploiements, suppression de pods, règles de routage Istio. **Ni** `Secret`, **ni** `exec`, **ni** RBAC, **ni** `PeerAuthentication`. |
+
+```bash
+bash scripts/k8s.sh rbac
+```
+
+Le script liste les comptes et les liaisons, vérifie qu'aucun pod n'a de jeton monté,
+puis interroge l'API avec `kubectl auth can-i --as=system:serviceaccount:taskflow:<compte>`.
+Chaque ligne doit finir par `OK`. On peut aussi agir sous une identité restreinte :
+
+```bash
+kubectl -n taskflow get pods --as=system:serviceaccount:taskflow:taskflow-viewer             # autorisé
+kubectl -n taskflow get secrets --as=system:serviceaccount:taskflow:taskflow-viewer          # Forbidden
+kubectl -n taskflow scale deployment/task-service --replicas=2   --as=system:serviceaccount:taskflow:taskflow-operator                                     # autorisé
+kubectl -n taskflow delete rolebinding taskflow-viewer   --as=system:serviceaccount:taskflow:taskflow-operator                                     # Forbidden
+```
+
+Un compte par pod donne aussi à chaque service sa propre identité mTLS dans Istio :
+`spiffe://cluster.local/ns/taskflow/sa/task-service`. Kiali l'affiche dans l'onglet
+*Workloads*, et elle permettra d'écrire des `AuthorizationPolicy` (qui a le droit
+d'appeler qui).
 
 ---
 

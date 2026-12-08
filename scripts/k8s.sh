@@ -9,6 +9,7 @@
 #   scripts/k8s.sh grafana     Grafana on http://localhost:3000
 #   scripts/k8s.sh jaeger      Jaeger on http://localhost:16686 (traces)
 #   scripts/k8s.sh prometheus  Prometheus on http://localhost:9090
+#   scripts/k8s.sh rbac        check the RBAC rules with kubectl auth can-i
 #   scripts/k8s.sh images      rebuild the six images and roll the deployments
 #   scripts/k8s.sh down        delete TaskFlow (volumes included) and stop Minikube
 #
@@ -95,12 +96,40 @@ addons() {
 }
 
 status() {
-  kubectl -n "$NS" get pods,svc,pvc
+  kubectl -n "$NS" get pods,svc,pvc,serviceaccounts
   echo
   kubectl -n "$NS" get gateways.networking.istio.io,virtualservices,destinationrules,peerauthentications 2>/dev/null
   kubectl get telemetries.telemetry.istio.io -A 2>/dev/null
   echo
   kubectl -n istio-system get pods
+}
+
+can() { # subject verb resource expected
+  local got
+  got="$(kubectl auth can-i "$2" "$3" -n "$NS" --as="system:serviceaccount:$NS:$1" 2>/dev/null || true)"
+  printf '  %-18s %-8s %-28s %-4s %s
+' "$1" "$2" "$3" "$got" "$([ "$got" = "$4" ] && echo OK || echo "UNEXPECTED (wanted $4)")"
+}
+
+rbac() {
+  step "ServiceAccounts and bindings"
+  kubectl -n "$NS" get serviceaccounts,roles,rolebindings
+  step "Pods: account used and API token mounted?"
+  kubectl -n "$NS" get pods -o custom-columns='POD:.metadata.name,SERVICEACCOUNT:.spec.serviceAccountName,AUTOMOUNT:.spec.automountServiceAccountToken'
+  step "kubectl auth can-i"
+  can task-service      list    pods                         no
+  can task-service      get     secrets                      no
+  can taskflow-viewer   list    pods                         yes
+  can taskflow-viewer   get     pods/log                     yes
+  can taskflow-viewer   get     secrets                      no
+  can taskflow-viewer   delete  pods                         no
+  can taskflow-operator patch   deployments                  yes
+  can taskflow-operator update  deployments/scale            yes
+  can taskflow-operator delete  pods                         yes
+  can taskflow-operator get     secrets                      no
+  can taskflow-operator create  pods/exec                    no
+  can taskflow-operator create  rolebindings                 no
+  can taskflow-operator delete  peerauthentications.security.istio.io no
 }
 
 forward() {
@@ -118,6 +147,7 @@ case "${1:-}" in
   up) require; cluster; istio; build_images; deploy; addons; status
       printf '\nNext: "scripts/k8s.sh forward" in one terminal, "scripts/k8s.sh kiali" in another,\nthen "python scripts/taskflow.py smoke" to generate traffic.\n' ;;
   status) status ;;
+  rbac) rbac ;;
   forward) forward "${2:-8080}" ;;
   kiali) dashboard Kiali kiali 20001 20001 ;;
   grafana) dashboard Grafana grafana 3000 3000 ;;

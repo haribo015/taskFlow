@@ -24,6 +24,8 @@ spec:
       labels:
         app: frontend
     spec:
+      serviceAccountName: frontend
+      automountServiceAccountToken: false
       containers:
         - name: frontend
           image: taskflow/frontend:latest
@@ -80,6 +82,8 @@ spec:
       labels:
         app: gateway
     spec:
+      serviceAccountName: gateway
+      automountServiceAccountToken: false
       containers:
         - name: gateway
           image: taskflow/gateway:latest
