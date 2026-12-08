@@ -10,6 +10,9 @@ Tortoise ORM pour les services, PostgreSQL et RabbitMQ pour les données et les
 > et [02 « produire et vérifier les preuves d'une image »](https://github.com/charroux/rental/blob/main/course/labs/tp02.qmd),
 > le déploiement Kubernetes et Istio du TP [servicemesh](https://github.com/charroux/servicemesh).
 
+> La [documentation technique](docs/documentation-technique.md) explique en détail chaque
+> composant et chaque technologie du projet.
+
 ---
 
 ## Sommaire
