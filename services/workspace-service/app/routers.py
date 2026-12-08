@@ -117,17 +117,13 @@ async def update_workspace(
 
 
 @router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_workspace(
-    workspace_id: int, current: AuthenticatedUser, relay: Relay
-) -> Response:
+async def delete_workspace(workspace_id: int, current: AuthenticatedUser, relay: Relay) -> Response:
     membership = await get_membership(workspace_id, current.id)
     require_role(membership, Role.OWNER)
     async with in_transaction():
         await membership.workspace.delete()
         # TaskService and AnalyticsService react to this event to clean up their own data
-        await record_event(
-            "workspace.deleted", {"workspace_id": workspace_id}, actor_id=current.id
-        )
+        await record_event("workspace.deleted", {"workspace_id": workspace_id}, actor_id=current.id)
     relay.notify()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

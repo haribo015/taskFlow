@@ -131,12 +131,19 @@ def make_dispatcher(
         if retry:
             logger.warning(
                 "Event %s failed (attempt %d/%d), retry in %d ms: %r",
-                routing_key, failures, max_attempts, RETRY_DELAY_MS, error,
+                routing_key,
+                failures,
+                max_attempts,
+                RETRY_DELAY_MS,
+                error,
             )
         else:
             logger.error(
                 "Event %s parked in %s after %d attempt(s): %r",
-                routing_key, target, failures, error,
+                routing_key,
+                target,
+                failures,
+                error,
             )
 
     async def on_message(message: AbstractIncomingMessage) -> None:
